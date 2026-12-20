@@ -19,13 +19,14 @@ Gold answers / evidence / question_type are written ONLY to the eval_metadata
 files, never to the cases files that the pipeline actually reads (section 3.1
 "推理与评估分离" / inference-evaluation separation).
 
-Dataset download: this script does not fetch the dataset itself (the files
-are only distributed via Hugging Face / git-lfs, which this environment
-cannot reach). Get them yourself first, e.g.:
-    git clone https://github.com/yixuantt/MultiHop-RAG.git
-    cd MultiHop-RAG && git lfs pull   # restores dataset/corpus.json & dataset/MultiHopRAG.json
-  or download corpus.json / MultiHopRAG.json directly from
-    https://huggingface.co/datasets/yixuantt/MultiHopRAG
+Dataset download: this script does not fetch the dataset itself. The GitHub
+repo (yixuantt/MultiHop-RAG) no longer carries a dataset/ folder in its
+current history, so download the two files straight from Hugging Face:
+    curl -L -f -o data/raw/corpus.json \
+      https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/main/corpus.json
+    curl -L -f -o data/raw/MultiHopRAG.json \
+      https://huggingface.co/datasets/yixuantt/MultiHopRAG/resolve/main/MultiHopRAG.json
+  (see README.md section 2 for a huggingface_hub fallback if curl is blocked)
 """
 
 from __future__ import annotations
@@ -86,23 +87,55 @@ def normalize_whitespace(s: str) -> str:
     return re.sub(r"\s+", " ", s or "").strip()
 
 
+_QUOTE_MAP = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-"})
+
+
+def normalize_for_match(s: str) -> str:
+    """Used ONLY to decide whether a gold fact is present in a chunk -- not
+    for anything displayed. Case-insensitive and unifies typographic
+    quotes/dashes to their plain-ASCII equivalents, since the evidence_list
+    'fact' field and the corpus article text can differ in exactly these
+    cosmetic ways despite describing the same sentence."""
+    return normalize_whitespace(s).lower().translate(_QUOTE_MAP)
+
+
 def load_json(path: str):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
 def chunk_article(tokenizer, document_id: str, title: str, body: str, chunk_tokens: int, overlap_tokens: int):
-    """Sliding-window chunking over the embedding model's own tokenizer."""
-    ids = tokenizer.encode(body, add_special_tokens=False)
-    if len(ids) == 0:
+    """
+    Sliding-window chunking over the embedding model's own tokenizer, sliced
+    directly from the ORIGINAL article text via character offsets -- NOT
+    reconstructed with tokenizer.decode(). WordPiece decode is lossy (drops
+    original spacing/quote-style/casing), which silently broke gold-evidence
+    substring matching in map_evidence_to_chunks() (every chunk's text
+    subtly differed from the original article, so a verbatim "fact" string
+    almost never matched). Slicing the real text by offsets preserves it
+    exactly, as long as the tokenizer is a fast (Rust-backed) one that
+    supports return_offsets_mapping.
+    """
+    encoding = tokenizer(body, add_special_tokens=False, return_offsets_mapping=True)
+    offsets = encoding["offset_mapping"]
+    if len(offsets) == 0:
         return []
     chunks = []
     step = max(1, chunk_tokens - overlap_tokens)
     start = 0
     idx = 0
-    while start < len(ids):
-        window = ids[start : start + chunk_tokens]
-        text = tokenizer.decode(window, skip_special_tokens=True)
+    n = len(offsets)
+    while start < n:
+        end = min(start + chunk_tokens, n)
+        window_offsets = offsets[start:end]
+        # skip any (0, 0) special/empty-token offsets defensively (shouldn't
+        # occur with add_special_tokens=False, but never trust silently)
+        real = [o for o in window_offsets if o[1] > o[0]]
+        if not real:
+            break
+        char_start = real[0][0]
+        char_end = real[-1][1]
+        text = body[char_start:char_end]
         chunk_id = stable_id(document_id, str(idx))
         chunks.append(
             {
@@ -114,7 +147,7 @@ def chunk_article(tokenizer, document_id: str, title: str, body: str, chunk_toke
             }
         )
         idx += 1
-        if start + chunk_tokens >= len(ids):
+        if end >= n:
             break
         start += step
     return chunks
@@ -157,8 +190,9 @@ def map_evidence_to_chunks(evidence_list: list[dict], doc_id_by_title: dict, chu
         document_id = doc_id_by_title.get(title.lower())
         chunk_id = "unknown"
         if document_id and document_id in chunks_by_document:
+            fact_norm = normalize_for_match(fact)
             for c in chunks_by_document[document_id]:
-                if fact and fact in normalize_whitespace(c["text"]):
+                if fact_norm and fact_norm in normalize_for_match(c["text"]):
                     chunk_id = c["chunk_id"]
                     break
         mapped.append(
@@ -207,7 +241,14 @@ def main():
 
     from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(config["embedding_model"])
+    tokenizer = AutoTokenizer.from_pretrained(config["embedding_model"], use_fast=True)
+    if not tokenizer.is_fast:
+        print(
+            "[prepare_data] ERROR: need a fast (Rust-backed) tokenizer for offset-mapping-based "
+            "chunking (see chunk_article's docstring for why). The tokenizer loaded for "
+            f"{config['embedding_model']!r} is not fast. Try `pip install -U tokenizers transformers`."
+        )
+        sys.exit(1)
 
     chunks, doc_id_by_title = build_corpus_chunks(
         corpus_records, tokenizer, config["chunk_tokens"], config["chunk_overlap_tokens"]
