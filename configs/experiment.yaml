@@ -1,0 +1,41 @@
+# Experiment configuration for CS5100 RAG project.
+#
+# dataset / llm_model / llm_provider are intentionally null: per Implementation
+# Specification section 7, a formal run must not start until the team has
+# confirmed these. Fill them in once confirmed, then freeze this file before
+# running the official test split (do not edit per-method afterward).
+
+dataset: multihop_rag              # "multihop_rag" (only dataset currently supported by data/prepare_data.py)
+llm_model: claude-haiku-5-5            # e.g. "claude-haiku-5-5" -- fill in the exact model string you will use
+llm_provider: anthropic         # e.g. "anthropic"
+seed: 42
+debug_sample_size: 10
+embedding_model: sentence-transformers/all-MiniLM-L6-v2
+chunk_tokens: 220
+chunk_overlap_tokens: 40
+initial_top_k: 2
+additional_top_k: 2
+max_additional_rounds: 2
+temperature: 0            # ignored/omitted for models that reject it (e.g. Haiku 5.5); see manifest
+effort: low               # output_config.effort -- Haiku 5.5-class models default to "medium" adaptive
+                          # thinking that eats into max_tokens before any visible text; "low" leaves more
+                          # of the budget for the actual answer. Ignored for models that don't support it.
+max_tokens_generate: 600  # bumped from 300: thinking tokens (if any) count against this budget too
+max_tokens_checker: 1024  # bumped from 500: same reason, plus verbose missing_information lists
+request_timeout_s: 60
+checker_json_retries: 1    # spec section 5.1 says "one bounded retry" -- keep at 1, do not raise
+                           # this to paper over failures; if errors persist after the max_tokens
+                           # fix below, that is itself a result worth reporting (status="error"),
+                           # not something to retry away.
+
+# MultiHop-RAG sampling plan (Implementation Spec section 3)
+sampling:
+  non_null_per_category: 20     # Inference / Comparison / Temporal -> 20 each = 60
+  null_count: 20
+  debug_count: 10               # independent debug questions, excluded from the official test set
+
+methods:
+  - basic_rag
+  - sufficiency_rag
+  - gap_guided_rag
+  - fixed_query_rag
